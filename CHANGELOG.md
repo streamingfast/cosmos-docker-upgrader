@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## Unreleased
+
+### Added
+
+- Pull the images of `docker-compose.yml-next` as soon as it is staged, instead of only when the chain halts, so they are already cached at upgrade time and a registry outage (e.g. a `504 Gateway Timeout`) no longer delays the upgrade. A failed pull is logged as a warning and retried at every heartbeat, and the status line reports `staged_images_pulled` / `staged_images_pull_error`. Disabled along with `--pre-pull=false`.
+
 ## v1.1.3
 
 ### Fixed

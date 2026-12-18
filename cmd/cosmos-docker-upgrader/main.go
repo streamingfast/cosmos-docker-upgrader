@@ -67,7 +67,7 @@ A status line is logged at startup, on every state change and on a heartbeat
 	flags.DurationVar(&config.PollInterval, "poll-interval", 30*time.Second, "How often to re-check both folders in case a filesystem event was missed, 0 disables polling")
 	flags.DurationVar(&config.RetryInterval, "retry-interval", 5*time.Minute, "How long to wait before retrying a failed upgrade, restaging docker-compose.yml-next retries immediately")
 	flags.StringVar(&rpcURL, "rpc-url", "", "CometBFT RPC of the node (e.g. http://localhost:26657), used to clear upgrade-info.json once the node committed past the plan height, empty disables the check")
-	flags.BoolVar(&config.PrePull, "pre-pull", true, "Pull the images of docker-compose.yml-next before stopping the chain, so a missing image aborts the upgrade with the chain still running")
+	flags.BoolVar(&config.PrePull, "pre-pull", true, "Pull the images of docker-compose.yml-next as soon as it is staged (failures retried at every heartbeat) and again before stopping the chain, so a missing image aborts the upgrade with the chain still running")
 	flags.BoolVar(&config.RestartPreviousOnFailure, "restart-previous-on-failure", false, "When the upgraded containers fail to start, start the previous ones again after rolling back the compose files. Only safe if the previous binary cannot run past the upgrade height")
 	flags.DurationVar(&config.DebounceDelay, "debounce-delay", 500*time.Millisecond, "How long to wait after a filesystem event before acting, to let the file be fully written")
 

@@ -21,12 +21,12 @@ func TestEvaluate_StagingOrderDoesNotMatter(t *testing.T) {
 		fixture.stageComposeNext("image: chain:v2")
 		fixture.evaluate()
 		assert.Equal(t, StateArmed, fixture.upgrader.state)
-		assert.Empty(t, fixture.runner.commands, "no upgrade until the chain halts")
+		assert.Equal(t, []string{pullCommand}, fixture.runner.commands, "images are pulled ahead, but no upgrade until the chain halts")
 
 		fixture.writeUpgradeInfo("v2.0.0", 100)
 		fixture.evaluate()
 
-		assert.Equal(t, upgradeCommands, fixture.runner.commands)
+		assert.Equal(t, withEarlyPull(upgradeCommands), fixture.runner.commands)
 		fixture.assertUpgradeApplied("image: chain:v2")
 	})
 
@@ -64,7 +64,7 @@ func TestEvaluate_StaleUpgradeSignalDoesNotRetrigger(t *testing.T) {
 	fixture.evaluate()
 
 	assert.Equal(t, StateArmed, fixture.upgrader.state)
-	assert.Empty(t, fixture.runner.commands, "an applied upgrade-info.json must not trigger an upgrade")
+	assert.Equal(t, []string{pullCommand}, fixture.runner.commands, "an applied upgrade-info.json must not trigger an upgrade")
 	assert.Equal(t, 1, fixture.upgrader.upgradesApplied)
 }
 
@@ -171,7 +171,7 @@ func TestEvaluate_StaleSignalFromOutOfBandUpgrade(t *testing.T) {
 		fixture.evaluate()
 
 		assert.Equal(t, StateArmed, fixture.upgrader.state)
-		assert.Empty(t, fixture.runner.commands, "a stale signal must not trigger an upgrade")
+		assert.Equal(t, []string{pullCommand}, fixture.runner.commands, "a stale signal must not trigger an upgrade")
 	})
 
 	t.Run("signal arriving together with a staged compose file", func(t *testing.T) {
@@ -183,7 +183,7 @@ func TestEvaluate_StaleSignalFromOutOfBandUpgrade(t *testing.T) {
 		fixture.evaluate()
 
 		assert.Equal(t, StateArmed, fixture.upgrader.state)
-		assert.Empty(t, fixture.runner.commands)
+		assert.Equal(t, []string{pullCommand}, fixture.runner.commands)
 	})
 
 	t.Run("halted node at the plan height upgrades", func(t *testing.T) {
@@ -256,7 +256,7 @@ func TestEvaluate_SignalClearedOnceNodeCommittedPlanHeight(t *testing.T) {
 	fixture.stageComposeNext("image: chain:v3")
 	fixture.evaluate()
 	assert.Equal(t, StateArmed, fixture.upgrader.state)
-	assert.Empty(t, fixture.runner.commands)
+	assert.Equal(t, []string{pullCommand}, fixture.runner.commands)
 }
 
 func TestEvaluate_RestagedNextDoesNotRetriggerAppliedPlan(t *testing.T) {
@@ -268,14 +268,14 @@ func TestEvaluate_RestagedNextDoesNotRetriggerAppliedPlan(t *testing.T) {
 	fixture.evaluate()
 
 	assert.Equal(t, StateArmed, fixture.upgrader.state)
-	assert.Empty(t, fixture.runner.commands, "node is not past the plan height yet, the applied plan must not re-run")
+	assert.Equal(t, []string{pullCommand}, fixture.runner.commands, "node is not past the plan height yet, the applied plan must not re-run")
 	assert.True(t, fixture.signalExists())
 	assert.Equal(t, "image: chain:v2", fixture.readCompose())
 
 	// The next halt overwrites the file with a new plan, that one fires.
 	fixture.writeUpgradeInfo("v3.0.0", 200)
 	fixture.evaluate()
-	assert.Equal(t, upgradeCommands, fixture.runner.commands)
+	assert.Equal(t, withEarlyPull(upgradeCommands), fixture.runner.commands)
 	assert.Equal(t, "image: chain:v3", fixture.readCompose())
 }
 
@@ -289,7 +289,7 @@ func TestEvaluate_NoHeightSourceIgnoresAppliedPlanForever(t *testing.T) {
 	}
 
 	assert.Equal(t, StateArmed, fixture.upgrader.state)
-	assert.Empty(t, fixture.runner.commands)
+	assert.Equal(t, []string{pullCommand, pullCommand, pullCommand}, fixture.runner.commands, "each staging is pulled ahead, nothing else runs")
 	assert.True(t, fixture.signalExists(), "without a height source the file is left in place")
 }
 
@@ -305,7 +305,7 @@ func TestEvaluate_AppliedPlanSurvivesUpgraderRestart(t *testing.T) {
 	fixture.evaluate()
 
 	assert.Equal(t, StateArmed, restarted.state)
-	assert.Empty(t, fixture.runner.commands, "the applied plan must be remembered across restarts")
+	assert.Equal(t, []string{pullCommand}, fixture.runner.commands, "the applied plan must be remembered across restarts")
 }
 
 // Escape hatch: the swap succeeded but the new binary is broken, the operator
@@ -316,12 +316,12 @@ func TestEvaluate_DeletingAppliedMarkerRearmsPlan(t *testing.T) {
 
 	fixture.stageComposeNext("image: chain:v2-fixed")
 	fixture.evaluate()
-	require.Empty(t, fixture.runner.commands)
+	require.Equal(t, []string{pullCommand}, fixture.runner.commands)
 
 	require.NoError(t, os.Remove(filepath.Join(fixture.dataFolder, UpgradeInfoApplied)))
 	fixture.evaluate()
 
-	assert.Equal(t, upgradeCommands, fixture.runner.commands, "no restart of the upgrader needed")
+	assert.Equal(t, withEarlyPull(upgradeCommands), fixture.runner.commands, "no restart of the upgrader needed")
 	assert.Equal(t, "image: chain:v2-fixed", fixture.readCompose())
 }
 
@@ -361,6 +361,70 @@ func TestPerformUpgrade_PrePullDisabled(t *testing.T) {
 
 	assert.Equal(t, []string{"docker-compose down", "docker-compose up -d"}, fixture.runner.commands)
 	fixture.assertUpgradeApplied("image: chain:v2")
+}
+
+func TestEvaluate_ArmedPullsStagedImagesAhead(t *testing.T) {
+	t.Run("pulled once per staging", func(t *testing.T) {
+		fixture := newFixture(t)
+
+		fixture.stageComposeNext("image: chain:v2")
+		fixture.evaluate()
+		fixture.evaluate()
+		fixture.upgrader.heartbeat(context.Background())
+
+		assert.Equal(t, StateArmed, fixture.upgrader.state)
+		assert.Equal(t, []string{pullCommand}, fixture.runner.commands, "a pulled staging is not pulled again until the upgrade")
+		assert.False(t, fixture.upgrader.stagedPullFailed())
+
+		fixture.stageComposeNext("image: chain:v2-restaged")
+		fixture.evaluate()
+
+		assert.Equal(t, []string{pullCommand, pullCommand}, fixture.runner.commands, "a restaged file is pulled again")
+	})
+
+	t.Run("failure is retried at the heartbeat only", func(t *testing.T) {
+		fixture := newFixture(t)
+		fixture.runner.failOnce(pullCommand)
+
+		fixture.stageComposeNext("image: chain:v2")
+		fixture.evaluate()
+		fixture.evaluate()
+
+		assert.Equal(t, []string{pullCommand}, fixture.runner.commands, "a failed pull must not be retried on every poll tick")
+		assert.True(t, fixture.upgrader.stagedPullFailed())
+
+		fixture.upgrader.heartbeat(context.Background())
+
+		assert.Equal(t, []string{pullCommand, pullCommand}, fixture.runner.commands)
+		assert.False(t, fixture.upgrader.stagedPullFailed())
+
+		fixture.upgrader.heartbeat(context.Background())
+		assert.Equal(t, []string{pullCommand, pullCommand}, fixture.runner.commands, "a successful pull is not retried")
+	})
+
+	t.Run("failure does not prevent the upgrade", func(t *testing.T) {
+		fixture := newFixture(t)
+		fixture.runner.failOnce(pullCommand)
+
+		fixture.stageComposeNext("image: chain:v2")
+		fixture.evaluate()
+		fixture.writeUpgradeInfo("v2.0.0", 100)
+		fixture.evaluate()
+
+		assert.Equal(t, withEarlyPull(upgradeCommands), fixture.runner.commands)
+		fixture.assertUpgradeApplied("image: chain:v2")
+	})
+
+	t.Run("disabled with pre-pull", func(t *testing.T) {
+		fixture := newFixture(t)
+		fixture.upgrader.config.PrePull = false
+
+		fixture.stageComposeNext("image: chain:v2")
+		fixture.evaluate()
+		fixture.upgrader.heartbeat(context.Background())
+
+		assert.Empty(t, fixture.runner.commands)
+	})
 }
 
 func TestPerformUpgrade_StartFailureRollsBack(t *testing.T) {
@@ -446,6 +510,11 @@ func TestValidate(t *testing.T) {
 const pullCommand = "docker-compose -f " + DockerComposeNext + " pull"
 
 var upgradeCommands = []string{pullCommand, "docker-compose down", "docker-compose up -d"}
+
+// withEarlyPull prefixes commands with the pull done when the upgrader got armed.
+func withEarlyPull(commands []string) []string {
+	return append([]string{pullCommand}, commands...)
+}
 
 // fixture wires an Upgrader over two temporary folders and a fake runner.
 type fixture struct {
