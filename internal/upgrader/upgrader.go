@@ -49,6 +49,9 @@ type Config struct {
 
 	// PrePull pulls the images of docker-compose.yml-next before stopping
 	// anything, so a missing image aborts the upgrade with the chain untouched.
+	// The images are also pulled as soon as the file is staged, a failure being
+	// retried at every heartbeat, so the pull at upgrade time is a cache hit and
+	// a bad image shows up long before the chain halts.
 	PrePull bool
 
 	// RestartPreviousOnFailure starts the previous containers again after a
@@ -63,6 +66,19 @@ type UpgradeResult struct {
 	StartedAt time.Time
 	Duration  time.Duration
 	Err       error
+}
+
+// StagedPullResult records the early pull of the images of one staging of
+// docker-compose.yml-next, identified by its size and modification time.
+type StagedPullResult struct {
+	Size    int64
+	ModTime time.Time
+	At      time.Time
+	Err     error
+}
+
+func (r *StagedPullResult) matches(next *FileStat) bool {
+	return r != nil && next != nil && r.Size == next.Size && r.ModTime.Equal(next.ModTime)
 }
 
 // Upgrader watches the chain and data folders and performs the Docker Compose
@@ -84,6 +100,10 @@ type Upgrader struct {
 	// upgrade-info.json-applied failed. The disk is the source of truth otherwise,
 	// so deleting that file by hand re-arms the plan without a restart.
 	unpersistedApplied *UpgradePlan
+
+	// stagedPull is the outcome of the early pull of the images of the staged
+	// docker-compose.yml-next, nil until one ran.
+	stagedPull *StagedPullResult
 
 	// statusTimer is nil when the heartbeat is disabled.
 	statusTimer *time.Timer
@@ -182,11 +202,19 @@ func (u *Upgrader) Run(ctx context.Context) error {
 			u.evaluate(ctx, "poll", false)
 
 		case <-statusC:
-			u.mu.Lock()
-			u.logStatus("heartbeat", u.state)
-			u.mu.Unlock()
+			u.heartbeat(ctx)
 		}
 	}
+}
+
+// heartbeat retries a failed early pull of the staged images, keeping the retries
+// to one per heartbeat, then logs the status line.
+func (u *Upgrader) heartbeat(ctx context.Context) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	u.pullStagedImages(ctx, true)
+	u.logStatus("heartbeat", u.state)
 }
 
 // isRelevantEvent filters out unrelated churn in the watched folders. The data
@@ -247,9 +275,44 @@ func (u *Upgrader) evaluate(ctx context.Context, trigger string, force bool) {
 		u.logFileChanges(previousSnapshot, snapshot)
 	}
 
-	if state == StateUpgradeReady {
+	switch state {
+	case StateArmed:
+		u.pullStagedImages(ctx, false)
+	case StateUpgradeReady:
 		u.runUpgrade(ctx, snapshot)
 	}
+}
+
+// pullStagedImages pulls the images of docker-compose.yml-next while armed, so
+// they are in the local cache well before the chain halts and a missing image or
+// a registry outage is reported while there is still time to act. A staging is
+// pulled once, a failed pull is only retried when retryFailed is set, which the
+// heartbeat does to bound the retries. The caller must hold the lock.
+func (u *Upgrader) pullStagedImages(ctx context.Context, retryFailed bool) {
+	next := u.snapshot.ComposeNext
+	if !u.config.PrePull || u.state != StateArmed || next == nil {
+		return
+	}
+
+	if u.stagedPull.matches(next) && (u.stagedPull.Err == nil || !retryFailed) {
+		return
+	}
+
+	zlog.Info("pulling staged images ahead of the upgrade", zap.String("command", "docker-compose -f "+DockerComposeNext+" pull"))
+
+	startedAt := time.Now()
+	err := u.runner.Run(ctx, u.config.ChainFolder, "docker-compose", "-f", DockerComposeNext, "pull")
+	u.stagedPull = &StagedPullResult{Size: next.Size, ModTime: next.ModTime, At: startedAt, Err: err}
+
+	if err != nil {
+		zlog.Warn("could not pull staged images, retrying at the next heartbeat, the upgrade pulls them again before stopping anything",
+			zap.Duration("duration", time.Since(startedAt)),
+			zap.Error(err),
+		)
+		return
+	}
+
+	zlog.Info("staged images pulled", zap.Duration("duration", time.Since(startedAt)))
 }
 
 // logChainHead queries the node once at startup so a misconfigured --rpc-url
@@ -587,6 +650,17 @@ func (u *Upgrader) logStatus(reason string, previous State) {
 			zap.Time("compose_next_modified", next.ModTime),
 			zap.Duration("compose_next_age", time.Since(next.ModTime).Truncate(time.Second)),
 		)
+
+		if u.config.PrePull {
+			pulled := u.stagedPull.matches(next)
+			fields = append(fields, zap.Bool("staged_images_pulled", pulled && u.stagedPull.Err == nil))
+			if pulled && u.stagedPull.Err != nil {
+				fields = append(fields,
+					zap.Time("staged_images_pull_at", u.stagedPull.At),
+					zap.String("staged_images_pull_error", u.stagedPull.Err.Error()),
+				)
+			}
+		}
 	} else {
 		fields = append(fields, zap.Bool("compose_next_present", false))
 	}
@@ -623,12 +697,18 @@ func (u *Upgrader) logStatus(reason string, previous State) {
 		fields = append(fields, zap.Time("retry_after", u.retryAfter))
 	}
 
-	if u.state == StateBlocked || u.state == StateRetryPending {
+	if u.state == StateBlocked || u.state == StateRetryPending || u.stagedPullFailed() {
 		zlog.Warn(u.state.Message(), fields...)
 		return
 	}
 
 	zlog.Info(u.state.Message(), fields...)
+}
+
+// stagedPullFailed reports whether the early pull of the current staging failed,
+// which deserves a warning while armed.
+func (u *Upgrader) stagedPullFailed() bool {
+	return u.state == StateArmed && u.stagedPull.matches(u.snapshot.ComposeNext) && u.stagedPull.Err != nil
 }
 
 func (u *Upgrader) resetStatusTimer() {

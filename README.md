@@ -14,7 +14,7 @@ This tool monitors a data directory for the appearance of `upgrade-info.json` fi
 - Structured logging with a status line at startup, on every state change and on an hourly heartbeat
 - Polls as a safety net for filesystem events that are silently missed
 - Clears `upgrade-info.json` once the node has committed past the plan height (with `--rpc-url`), including one left behind by an upgrade applied by hand or by an older upgrader
-- Pulls the staged images before stopping anything, so a missing image never takes the chain down
+- Pulls the staged images as soon as `docker-compose.yml-next` is staged, retrying failures at every heartbeat, and again before stopping anything, so a missing image or a registry outage never takes the chain down
 - Safe upgrade process with backup creation, and rollback of the compose files when the new containers fail to start
 - Retries a failed upgrade instead of giving up
 
@@ -113,7 +113,7 @@ docker buildx build --target binary --output type=local,dest=dist \
 | `--retry-interval` | `5m` | How long to wait before retrying a failed upgrade, restaging `docker-compose.yml-next` retries immediately |
 | `--debounce-delay` | `500ms` | How long to wait after a filesystem event before acting, to let the file be fully written |
 | `--rpc-url` | | CometBFT RPC of the node, e.g. `http://localhost:26657`, enables clearing the signal once the node is past the plan height (see below) |
-| `--pre-pull` | `true` | Pull the images of `docker-compose.yml-next` before stopping the chain |
+| `--pre-pull` | `true` | Pull the images of `docker-compose.yml-next` as soon as it is staged and before stopping the chain |
 | `--restart-previous-on-failure` | `false` | Start the previous containers again when the upgraded ones fail to start |
 
 ### Help
@@ -148,9 +148,15 @@ The program reports one of these states in every status line:
 
 ## Upgrade Process
 
+As soon as `docker-compose.yml-next` is staged (state `armed`), its images are pulled
+with `docker-compose -f docker-compose.yml-next pull`, so they are in the local cache well
+before the chain halts. A failed pull is logged as a warning and retried at every heartbeat
+(`--status-interval`), the status line reports `staged_images_pulled` and the last
+`staged_images_pull_error`. Restaging the file pulls again. Skipped with `--pre-pull=false`.
+
 When `docker-compose.yml-next` and `upgrade-info.json` are both present, the program executes:
 
-1. `docker-compose -f docker-compose.yml-next pull` - Pull the new images, skipped with `--pre-pull=false`
+1. `docker-compose -f docker-compose.yml-next pull` - Pull the new images (a cache hit when pulled while armed), skipped with `--pre-pull=false`
 2. `docker-compose down` - Stop all containers
 3. `mv docker-compose.yml docker-compose.yml-backup` - Backup current config
 4. `mv docker-compose.yml-next docker-compose.yml` - Promote new config
@@ -255,7 +261,7 @@ when the tool runs inside a container.
 
 - Validates directories and required files on startup
 - Creates backups before making changes
-- Pulls staged images before stopping anything
+- Pulls staged images as soon as they are staged, and again before stopping anything
 - Restores the previous compose file if the new containers fail to start, optionally restarting the previous ones
 - Leaves `upgrade-info.json` in place on failure so the upgrade can be retried
 - Continues watching even after errors
